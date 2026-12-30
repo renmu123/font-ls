@@ -103,37 +103,25 @@ FontDescriptor::FontDescriptor(FontDescriptor *desc) {
   width = desc->width;
   italic = desc->italic;
   monospace = desc->monospace;
+  faceIndex = desc->faceIndex;
 }
 
 FontDescriptor::~FontDescriptor() {
-  if (path)
-    delete path;
-
-  if (postscriptName)
-    delete postscriptName;
-
-  if (family)
-    delete family;
-
-  if (localizedName)
-    delete localizedName;
-
-  if (enName)
-    delete enName;
-
-  if (style)
-    delete style;
-
-  postscriptName = NULL;
-  family = NULL;
-  localizedName = NULL;
-  enName = NULL;
-  style = NULL;
+  delete[] path;
+  delete[] postscriptName;
+  delete[] family;
+  delete[] localizedName;
+  delete[] enName;
+  delete[] style;
 }
 
 Napi::Object FontDescriptor::toJSObject(Napi::Env env) {
   Napi::EscapableHandleScope scope(env);
   Napi::Object res = Napi::Object::New(env);
+  if (faceIndex >= 0) {
+    res.Set("faceIndex", Napi::Number::New(env, faceIndex));
+  }
+
   if (path) {
     res.Set(Napi::String::New(env, "path"), Napi::String::New(env, path));
   }

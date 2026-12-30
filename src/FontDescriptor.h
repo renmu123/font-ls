@@ -42,6 +42,7 @@ public:
   FontWidth width;
   bool italic;
   bool monospace;
+  int faceIndex = -1;
 
   FontDescriptor();
   FontDescriptor (const FontDescriptor&) = delete;

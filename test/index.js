@@ -18,6 +18,79 @@ describe('font-manager', function() {
     assert.equal(typeof font.monospace, 'boolean');
   }
 
+  describe('resolveFontSync', function() {
+    it('rejects invalid requests and never substitutes an unrelated family', function() {
+      for (const options of [undefined, {}, {name: ' '}, {name: 'Arial\0MT'},
+        {name: 'Arial', weight: 0}, {name: 'Arial', italic: 1}]) {
+        assert.throws(() => fontManager.resolveFontSync(options), TypeError);
+      }
+      assert.strictEqual(fontManager.resolveFontSync({name: 'Missing__Font_D7598_09BE'}), null);
+    });
+
+    it('matches a family, style and exact PostScript name', function() {
+      const plain = fontManager.resolveFontSync({name: '  ' + standardFont + '  '});
+      assertFontDescriptor(plain);
+      assert.strictEqual(plain.postscriptName, postscriptName);
+      const styled = fontManager.resolveFontSync({name: standardFont, weight: 700, italic: true});
+      assertFontDescriptor(styled);
+      assert.strictEqual(styled.weight, 700);
+      assert.strictEqual(styled.italic, true);
+      const exact = fontManager.resolveFontSync({name: styled.postscriptName});
+      assert.strictEqual(exact.postscriptName, styled.postscriptName);
+      assert.strictEqual(exact.path, styled.path);
+      assert.strictEqual(exact.faceIndex, styled.faceIndex);
+    });
+
+    it('resolves Windows family aliases, TTC indices and real weights', function() {
+      if (process.platform !== 'win32') return this.skip();
+      const regular = fontManager.resolveFontSync({name: 'Microsoft YaHei'});
+      const ui = fontManager.resolveFontSync({name: 'Microsoft YaHei UI'});
+      if (!regular || !ui || regular.path !== ui.path) return this.skip();
+      assert.strictEqual(fontManager.resolveFontSync({name: '微软雅黑'}).path, regular.path);
+      assert.strictEqual(regular.faceIndex, 0);
+      assert.strictEqual(ui.faceIndex, 1);
+      assert.strictEqual(fontManager.resolveFontSync({name: 'Microsoft YaHei', weight: 700}).weight, 700);
+    });
+
+    for (const [name, weight, variant, italic = false] of [
+      ['Segoe UI', 300, 'Segoe UI Light'],
+      ['Segoe UI', 600, 'Segoe UI Semibold'],
+      ['Segoe UI', 600, 'Segoe UI Semibold', true],
+      ['Calibri', 300, 'Calibri Light'],
+      ['Arial', 900, 'Arial Black'],
+      ['微软雅黑', 300, 'Microsoft YaHei Light']
+    ]) {
+      it(`resolves Windows ${name} ${weight}${italic ? ' italic' : ''} across Win32 families`, function() {
+        if (process.platform !== 'win32') return this.skip();
+        const expected = fontManager.resolveFontSync({name: variant, italic});
+        if (!expected || expected.italic !== italic) return this.skip();
+        const actual = fontManager.resolveFontSync({name, weight, italic});
+        assert.strictEqual(actual.postscriptName, expected.postscriptName);
+        assert.strictEqual(actual.weight, expected.weight);
+        assert.strictEqual(actual.faceIndex, expected.faceIndex);
+      });
+    }
+
+    it('keeps explicit Windows widths and PostScript names when weights differ', function() {
+      if (process.platform !== 'win32') return this.skip();
+      const narrow = fontManager.resolveFontSync({name: 'Arial Narrow'});
+      if (!narrow) return this.skip();
+      const heavy = fontManager.resolveFontSync({name: 'Arial Narrow', weight: 900});
+      assert.strictEqual(heavy.width, narrow.width);
+      const exact = fontManager.resolveFontSync({name: narrow.postscriptName, weight: 900});
+      assert.strictEqual(exact.postscriptName, narrow.postscriptName);
+    });
+
+    it('finds a real face even when Windows can only simulate bold', function() {
+      if (process.platform !== 'win32') return this.skip();
+      const plain = fontManager.resolveFontSync({name: 'Segoe UI Emoji'});
+      if (!plain) return this.skip();
+      const bold = fontManager.resolveFontSync({name: 'Segoe UI Emoji', weight: 700});
+      assert.strictEqual(bold.family, plain.family);
+      assert(Number.isInteger(bold.faceIndex));
+    });
+  });
+
   describe('getAvailableFonts', function() {
     it('should getAvailableFonts asynchronously', function() {
       // CI on windows takes forever to finish this test.

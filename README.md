@@ -49,6 +49,7 @@ the platform APIs that are available.
   - [API](#api)
     - [getAvailableFonts()](#getavailablefonts)
     - [findFonts(fontDescriptor)](#findfontsfontdescriptor)
+    - [resolveFontSync(options)](#resolvefontsyncoptions)
     - [findFont(fontDescriptor)](#findfontfontdescriptor)
     - [substituteFont(postscriptName, text)](#substitutefontpostscriptname-text)
     - [Font Descriptor](#font-descriptor)
@@ -109,6 +110,19 @@ var fonts = fontManager.findFontsSync({ family: 'Arial' });
     width: 5,
     italic: false,
     monospace: false } ]
+```
+
+### resolveFontSync(options)
+
+Look up one installed family or PostScript name. An unknown name returns
+`null`. For family names, `weight` (default 400) and `italic` (default false)
+select the closest installed face. An explicit PostScript name identifies a
+specific face. Windows uses the DirectWrite font set on Windows 10 or newer
+and accepts localized family names. The lookup keeps no application cache.
+
+```js
+const face = fontManager.resolveFontSync({ name: 'Arial', weight: 700 });
+const exact = fontManager.resolveFontSync({ name: 'Arial-BoldMT' });
 ```
 
 ### findFont(fontDescriptor)
@@ -176,6 +190,9 @@ find fonts, but all methods return full font descriptors.
 | Name             | Type    | Description                                                                                                                                       |
 | ---------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `path`           | string  | The path to the font file in the filesystem. **(not applicable for queries, only for results)**                                                   |
+| `faceIndex`      | number  | Zero-based face index within the file, when available (Windows and Linux). Only returned in results. |
+| `localizedName`  | string  | Localized family name, when available. |
+| `enName`         | string  | English family name, when available. |
 | `postscriptName` | string  | The PostScript name of the font (e.g `'Arial-BoldMT'`). This uniquely identities a font in most cases.                                            |
 | `family`         | string  | The font family name (e.g `'Arial'`)                                                                                                              |
 | `style`          | string  | The font style name (e.g. `'Bold'`)                                                                                                               |

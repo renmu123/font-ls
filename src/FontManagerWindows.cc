@@ -1,268 +1,169 @@
-#define WINVER 0x0600
-#include <dwrite.h>
-#include <dwrite_1.h>
+#include <dwrite_3.h>
+#include <wrl/client.h>
+#include <cstdlib>
+#include <memory>
+#include <string>
 #include <unordered_set>
 
 #include "FontManagerImpl.h"
-#include "FontDescriptor.h"
-#include "ResultSet.h"
 
-#define RETURN_ERROR_CODE(hr) \
-  { long error = (hr); if (FAILED(error)) return error; }
-#define CONTINUE_ON_ERROR_CODE(hr) \
-  if (FAILED(hr)) continue;
+using Microsoft::WRL::ComPtr;
 
-WCHAR *utf8ToUtf16(const char *input) {
-  unsigned int len = MultiByteToWideChar(CP_UTF8, 0, input, -1, NULL, 0);
-  WCHAR *output = new WCHAR[len];
-  MultiByteToWideChar(CP_UTF8, 0, input, -1, output, len);
-  return output;
+#define RETURN_ERROR_CODE(expr) \
+  do { HRESULT error = (expr); if (FAILED(error)) return error; } while (false)
+
+static std::wstring utf8ToUtf16(const char *input) {
+  int length = MultiByteToWideChar(CP_UTF8, 0, input, -1, nullptr, 0);
+  if (!length) return {};
+  std::wstring result(length, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, input, -1, &result[0], length);
+  result.pop_back();
+  return result;
 }
 
-char *utf16ToUtf8(const WCHAR *input) {
-  unsigned int len = WideCharToMultiByte(CP_UTF8, 0, input, -1, NULL, 0, NULL, NULL);
-  char *output = new char[len];
-  WideCharToMultiByte(CP_UTF8, 0, input, -1, output, len, NULL, NULL);
-  return output;
+static std::string utf16ToUtf8(const WCHAR *input) {
+  int length = WideCharToMultiByte(CP_UTF8, 0, input, -1, nullptr, 0, nullptr, nullptr);
+  if (!length) return {};
+  std::string result(length, '\0');
+  WideCharToMultiByte(CP_UTF8, 0, input, -1, &result[0], length, nullptr, nullptr);
+  result.pop_back();
+  return result;
 }
 
-// returns the index of the user's locale in the set of localized strings
-long getLocaleIndex(unsigned int *index, IDWriteLocalizedStrings *strings) {
-  BOOL exists = false;
-  wchar_t localeName[LOCALE_NAME_MAX_LENGTH];
-
-  // Get the default locale for this user.
-  int success = GetUserDefaultLocaleName(localeName, LOCALE_NAME_MAX_LENGTH);
-
-  // If the default locale is returned, find that locale name, otherwise use "en-us".
-  if (success) {
-    RETURN_ERROR_CODE(strings->FindLocaleName(localeName, index, &exists));
+static std::string localizedString(IDWriteLocalizedStrings *strings, const WCHAR *locale) {
+  if (!strings) return {};
+  BOOL exists = FALSE;
+  UINT32 index = 0, length = 0;
+  if (!locale || FAILED(strings->FindLocaleName(locale, &index, &exists)) || !exists) {
+    if (FAILED(strings->FindLocaleName(L"en-us", &index, &exists)) || !exists) index = 0;
   }
-
-  // if the above find did not find a match, retry with US English
-  if (!exists) {
-    RETURN_ERROR_CODE(strings->FindLocaleName(L"en-us", index, &exists));
-  }
-
-  if (!exists)
-    *index = 0;
-
-  return 0;
+  if (FAILED(strings->GetStringLength(index, &length))) return {};
+  std::wstring str(length + 1, L'\0');
+  if (FAILED(strings->GetString(index, &str[0], length + 1))) return {};
+  return utf16ToUtf8(str.c_str());
 }
 
-unsigned int getLocaleIndexByName(unsigned int *index, IDWriteLocalizedStrings *strings,const wchar_t* localeName) {
-  BOOL exists = false;
+// Both IDWriteFont and IDWriteFontFace3 supply the same font metadata.
+template<typename Font>
+static HRESULT resultFromFace(FontDescriptor **res, IDWriteFontFace *face, Font *font) {
+  *res = nullptr;
+  UINT32 count = 0;
+  RETURN_ERROR_CODE(face->GetFiles(&count, nullptr));
+  if (count != 1) return S_OK;
 
-  // If the default locale is returned, find that locale name, otherwise use "en-us".
-  RETURN_ERROR_CODE(strings->FindLocaleName(localeName, index, &exists));
+  ComPtr<IDWriteFontFile> file;
+  ComPtr<IDWriteFontFileLoader> loader;
+  ComPtr<IDWriteLocalFontFileLoader> local;
+  RETURN_ERROR_CODE(face->GetFiles(&count, &file));
+  RETURN_ERROR_CODE(file->GetLoader(&loader));
+  if (FAILED(loader.As(&local))) return S_OK;
 
-  // if the above find did not find a match, retry with US English
-  if (!exists) {
-    RETURN_ERROR_CODE(strings->FindLocaleName(L"en-us", index, &exists));
-  }
+  const void *key;
+  UINT32 keySize = 0, length = 0;
+  RETURN_ERROR_CODE(file->GetReferenceKey(&key, &keySize));
+  RETURN_ERROR_CODE(local->GetFilePathLengthFromKey(key, keySize, &length));
+  std::wstring path(length + 1, L'\0');
+  RETURN_ERROR_CODE(local->GetFilePathFromKey(key, keySize, &path[0], length + 1));
 
-  if (!exists)
-    *index = 0;
+  ComPtr<IDWriteLocalizedStrings> names, postscript, style;
+  BOOL exists;
+  RETURN_ERROR_CODE(font->GetInformationalStrings(DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, &names, &exists));
+  RETURN_ERROR_CODE(font->GetInformationalStrings(DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME, &postscript, &exists));
+  RETURN_ERROR_CODE(font->GetInformationalStrings(DWRITE_INFORMATIONAL_STRING_WIN32_SUBFAMILY_NAMES, &style, &exists));
 
-  return 0;
+  WCHAR locale[LOCALE_NAME_MAX_LENGTH] = {};
+  GetUserDefaultLocaleName(locale, LOCALE_NAME_MAX_LENGTH);
+  std::string family = localizedString(names.Get(), locale);
+  ComPtr<IDWriteFontFace1> face1;
+  bool monospace = SUCCEEDED(face->QueryInterface(IID_PPV_ARGS(&face1))) && face1->IsMonospacedFont();
+  *res = new FontDescriptor(
+    utf16ToUtf8(path.c_str()).c_str(),
+    localizedString(postscript.Get(), locale).c_str(),
+    family.c_str(), family.c_str(), localizedString(names.Get(), L"en-us").c_str(),
+    localizedString(style.Get(), locale).c_str(),
+    (FontWeight)font->GetWeight(), (FontWidth)font->GetStretch(),
+    font->GetStyle() == DWRITE_FONT_STYLE_ITALIC, monospace
+  );
+  (*res)->faceIndex = face->GetIndex();
+  return S_OK;
 }
 
-unsigned int getLocaleIndexByName(IDWriteLocalizedStrings *strings, wchar_t* localeName) {
-  unsigned int index = 0;
-  BOOL exists = false;
-
-  // If the default locale is returned, find that locale name, otherwise use "en-us".
-  RETURN_ERROR_CODE(strings->FindLocaleName(localeName, &index, &exists));
-
-  // if the above find did not find a match, retry with US English
-  if (!exists) {
-    RETURN_ERROR_CODE(strings->FindLocaleName(L"en-us", &index, &exists));
-  }
-
-  if (!exists)
-    index = 0;
-
-  return index;
-}
-
-// gets a localized string for a font
-long getString(char **out, IDWriteFont *font, DWRITE_INFORMATIONAL_STRING_ID string_id, bool isLanguageSpecified = false,const wchar_t* localeName = L"ja-jp") {
-  *out = NULL;
-  IDWriteLocalizedStrings *strings = NULL;
-
-  BOOL exists = false;
-  RETURN_ERROR_CODE(font->GetInformationalStrings(
-    string_id,
-    &strings,
-    &exists
-  ));
-
-  if (exists) {
-    unsigned int index;
-    if(isLanguageSpecified) {
-      RETURN_ERROR_CODE(getLocaleIndexByName(&index, strings, localeName));
-    } else {
-      RETURN_ERROR_CODE(getLocaleIndex(&index, strings));
-    }
-    unsigned int len = 0;
-    WCHAR *str = NULL;
-
-    RETURN_ERROR_CODE(strings->GetStringLength(index, &len));
-    str = new WCHAR[len + 1];
-
-    RETURN_ERROR_CODE(strings->GetString(index, str, len + 1));
-
-    // convert to utf8
-    *out = utf16ToUtf8(str);
-    delete str;
-
-    strings->Release();
-  }
-
-  if (!*out) {
-    *out = new char[1];
-    *out[0] = '\0';
-  }
-
-  return 0;
-}
-
-long resultFromFont(FontDescriptor **res, IDWriteFont *font) {
-  IDWriteFontFace *face = NULL;
-  unsigned int numFiles = 0;
-
+static HRESULT resultFromFont(FontDescriptor **res, IDWriteFont *font) {
+  ComPtr<IDWriteFontFace> face;
   RETURN_ERROR_CODE(font->CreateFontFace(&face));
-
-  // get the font files from this font face
-  IDWriteFontFile *files = NULL;
-  RETURN_ERROR_CODE(face->GetFiles(&numFiles, NULL));
-  RETURN_ERROR_CODE(face->GetFiles(&numFiles, &files));
-
-  // return the first one
-  if (numFiles > 0) {
-    IDWriteFontFileLoader *loader = NULL;
-    IDWriteLocalFontFileLoader *fileLoader = NULL;
-    unsigned int nameLength = 0;
-    const void *referenceKey = NULL;
-    unsigned int referenceKeySize = 0;
-    WCHAR *name = NULL;
-
-    RETURN_ERROR_CODE(files[0].GetLoader(&loader));
-
-    // check if this is a local font file
-    HRESULT hr = loader->QueryInterface(__uuidof(IDWriteLocalFontFileLoader), (void **)&fileLoader);
-    if (SUCCEEDED(hr)) {
-      // get the file path
-      RETURN_ERROR_CODE(files[0].GetReferenceKey(&referenceKey, &referenceKeySize));
-      RETURN_ERROR_CODE(fileLoader->GetFilePathLengthFromKey(referenceKey, referenceKeySize, &nameLength));
-
-      name = new WCHAR[nameLength + 1];
-      RETURN_ERROR_CODE(fileLoader->GetFilePathFromKey(referenceKey, referenceKeySize, name, nameLength + 1));
-
-      char *psName = utf16ToUtf8(name);
-      char *postscriptName, *family, *localizedName, *enName, *style;
-      RETURN_ERROR_CODE(getString(&postscriptName, font, DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME));
-      RETURN_ERROR_CODE(getString(&family, font, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES));
-      RETURN_ERROR_CODE(getString(&localizedName, font, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES));
-      RETURN_ERROR_CODE(getString(&enName, font, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, true, L"en-us"));
-      RETURN_ERROR_CODE(getString(&style, font, DWRITE_INFORMATIONAL_STRING_WIN32_SUBFAMILY_NAMES));
-
-      bool monospace = false;
-      // this method requires windows 7, so we need to cast to an IDWriteFontFace1
-      IDWriteFontFace1 *face1;
-      hr = face->QueryInterface(__uuidof(IDWriteFontFace1), (void **)&face1);
-      if (SUCCEEDED(hr)) {
-        monospace = face1->IsMonospacedFont() == TRUE;
-      };
-
-      *res = new FontDescriptor(
-        psName,
-        postscriptName,
-        family,
-        localizedName,
-        enName,
-        style,
-        (FontWeight) font->GetWeight(),
-        (FontWidth) font->GetStretch(),
-        font->GetStyle() == DWRITE_FONT_STYLE_ITALIC,
-        monospace
-      );
-
-      delete psName;
-      delete name;
-      delete postscriptName;
-      delete family;
-      delete localizedName;
-      delete enName;
-      delete style;
-      fileLoader->Release();
-    }
-
-    loader->Release();
-  }
-
-  face->Release();
-  files->Release();
-
-  return 0;
+  return resultFromFace(res, face.Get(), font);
 }
 
 FontManagerImpl::FontManagerImpl() : instance_data(nullptr) {}
 FontManagerImpl::~FontManagerImpl() {}
 
+// Win32 can split weights into separate families (e.g. Segoe UI Semibold).
+// Use the Win32 match to preserve the requested width when searching WWS.
+long FontManagerImpl::resolveFont(FontDescriptor **result, const char *name, int weight, bool italic) {
+  *result = nullptr;
+  ComPtr<IDWriteFactory3> factory;
+  RETURN_ERROR_CODE(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory3),
+    reinterpret_cast<IUnknown**>(factory.GetAddressOf())));
+  ComPtr<IDWriteFontSet> fonts;
+  RETURN_ERROR_CODE(factory->GetSystemFontSet(&fonts));
+  std::wstring query = utf8ToUtf16(name);
+  ComPtr<IDWriteFontFace3> best;
+  int distance = 2000;
+  for (auto id : {DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME,
+                  DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME,
+                  DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME}) {
+    // A family can share its name with the regular face's PostScript name.
+    if (best && id == DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME) continue;
+    const auto stretch = best ? best->GetStretch() : DWRITE_FONT_STRETCH_UNDEFINED;
+    DWRITE_FONT_PROPERTY property = {id, query.c_str(), nullptr};
+    ComPtr<IDWriteFontSet> matches;
+    RETURN_ERROR_CODE(fonts->GetMatchingFonts(&property, 1, &matches));
+    for (UINT32 i = 0; i < matches->GetFontCount(); ++i) {
+      ComPtr<IDWriteFontFaceReference> ref;
+      ComPtr<IDWriteFontFace3> face;
+      if (FAILED(matches->GetFontFaceReference(i, &ref)) ||
+          ref->GetSimulations() != DWRITE_FONT_SIMULATIONS_NONE ||
+          ref->GetLocality() != DWRITE_LOCALITY_LOCAL ||
+          FAILED(ref->CreateFontFace(&face))) continue;
+      if (stretch != DWRITE_FONT_STRETCH_UNDEFINED && face->GetStretch() != stretch) continue;
+      bool isItalic = face->GetStyle() == DWRITE_FONT_STYLE_ITALIC;
+      int diff = std::abs((int)face->GetWeight() - weight) + (italic != isItalic ? 1000 : 0);
+      if (diff < distance) {
+        best = face;
+        distance = diff;
+        if (!distance) break;
+      }
+    }
+    if (best && (!distance || id == DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME)) break;
+  }
+  return best ? resultFromFace(result, best.Get(), best.Get()) : S_OK;
+}
+
 long FontManagerImpl::getAvailableFonts(ResultSet **resultSet) {
-  int count = 0;
-
-  IDWriteFactory *factory = NULL;
-
-  // TODO: I don't know if the "internal state" being referred to here is in the factory object or in static memory. isolate until I figure it out
-  RETURN_ERROR_CODE(DWriteCreateFactory(
-    DWRITE_FACTORY_TYPE_ISOLATED,
-    __uuidof(IDWriteFactory),
-    reinterpret_cast<IUnknown**>(&factory)
-  ));
-
-  // Get the system font collection.
-  IDWriteFontCollection *collection = NULL;
-
+  ComPtr<IDWriteFactory> factory;
+  RETURN_ERROR_CODE(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory),
+    reinterpret_cast<IUnknown**>(factory.GetAddressOf())));
+  ComPtr<IDWriteFontCollection> collection;
   RETURN_ERROR_CODE(factory->GetSystemFontCollection(&collection));
 
-  // Get the number of font families in the collection.
-  int familyCount = collection->GetFontFamilyCount();
-
-  // track postscript names we've already added
-  // using a set so we don't get any duplicates.
   std::unordered_set<std::string> psNames;
-
   *resultSet = new ResultSet();
-  for (int i = 0; i < familyCount; i++) {
-    IDWriteFontFamily *family = NULL;
-
-    // Get the font family.
-    CONTINUE_ON_ERROR_CODE(collection->GetFontFamily(i, &family));
-    int fontCount = family->GetFontCount();
-
-    for (int j = 0; j < fontCount; j++) {
-      IDWriteFont *desc = NULL;
-      FontDescriptor *result = NULL;
-
-      CONTINUE_ON_ERROR_CODE(family->GetFont(j, &desc));
-      CONTINUE_ON_ERROR_CODE(resultFromFont(&result, desc));
-      if (psNames.count(result->postscriptName) == 0) {
+  for (UINT32 i = 0; i < collection->GetFontFamilyCount(); ++i) {
+    ComPtr<IDWriteFontFamily> family;
+    if (FAILED(collection->GetFontFamily(i, &family))) continue;
+    for (UINT32 j = 0; j < family->GetFontCount(); ++j) {
+      ComPtr<IDWriteFont> font;
+      FontDescriptor *result = nullptr;
+      if (FAILED(family->GetFont(j, &font)) ||
+          FAILED(resultFromFont(&result, font.Get())) || !result) continue;
+      if (psNames.insert(result->postscriptName).second) {
         (*resultSet)->push_back(result);
-        psNames.insert(result->postscriptName);
       } else {
         delete result;
       }
     }
-
-    family->Release();
   }
-
-  collection->Release();
-  factory->Release();
-
-  return 0;
+  return S_OK;
 }
 
 bool resultMatches(FontDescriptor *result, FontDescriptor *desc) {
@@ -306,63 +207,35 @@ long FontManagerImpl::findFonts(ResultSet** fonts, FontDescriptor *desc) {
 }
 
 long FontManagerImpl::findFont(FontDescriptor **foundFont, FontDescriptor *desc) {
-  ResultSet *fonts;
-  *foundFont = NULL;
-  RETURN_ERROR_CODE(findFonts(&fonts, desc));
+  *foundFont = nullptr;
+  ResultSet *fonts = nullptr;
+  RETURN_ERROR_CODE(getAvailableFonts(&fonts));
+  std::unique_ptr<ResultSet> owner(fonts);
+  if (fonts->empty()) return E_FAIL;
 
-  // if we didn't find anything, try again with only the font traits, no string names
-  if (fonts->size() == 0) {
-    delete fonts;
-
-    FontDescriptor *fallback = new FontDescriptor(
-      NULL, NULL, NULL, NULL, NULL, NULL,
-      desc->weight, desc->width, desc->italic, false
-    );
-
-    RETURN_ERROR_CODE(findFonts(&fonts, fallback));
+  // Preserve the legacy findFont fallback order using a single collection.
+  FontDescriptor traits(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        desc->weight, desc->width, desc->italic, false);
+  FontDescriptor *fallback = nullptr;
+  for (auto *font : *fonts) {
+    if (resultMatches(font, desc)) {
+      *foundFont = new FontDescriptor(font);
+      return S_OK;
+    }
+    if (!fallback && resultMatches(font, &traits)) fallback = font;
   }
-
-  // ok, nothing. shouldn't happen often.
-  // just return the first available font
-  if (fonts->size() == 0) {
-    delete fonts;
-    RETURN_ERROR_CODE(getAvailableFonts(&fonts));
-  }
-
-  // hopefully we found something now.
-  // copy and return the first result
-  if (fonts->size() > 0) {
-    *foundFont = new FontDescriptor(fonts->front());
-    delete fonts;
-    return 0;
-  }
-
-  // whoa, weird. no fonts installed or something went wrong.
-  delete fonts;
-  return 1;
+  *foundFont = new FontDescriptor(fallback ? fallback : fonts->front());
+  return S_OK;
 }
 
 // custom text renderer used to determine the fallback font for a given char
 class FontFallbackRenderer : public IDWriteTextRenderer {
 public:
-  IDWriteFontCollection *systemFonts;
-  IDWriteFont *font;
-  unsigned long refCount;
+  ComPtr<IDWriteFontCollection> systemFonts;
+  ComPtr<IDWriteFont> font;
+  unsigned long refCount = 0;
 
-  FontFallbackRenderer(IDWriteFontCollection *collection) {
-    refCount = 0;
-    collection->AddRef();
-    systemFonts = collection;
-    font = NULL;
-  }
-
-  ~FontFallbackRenderer() {
-    if (systemFonts)
-      systemFonts->Release();
-
-    if (font)
-      font->Release();
-  }
+  explicit FontFallbackRenderer(IDWriteFontCollection *collection) : systemFonts(collection) {}
 
   // IDWriteTextRenderer methods
   IFACEMETHOD(DrawGlyphRun)(
@@ -459,91 +332,35 @@ public:
 };
 
 long FontManagerImpl::substituteFont(FontDescriptor **res, char *postscriptName, char *string) {
-  IDWriteFactory *factory = NULL;
-  // TODO: I don't know if the "internal state" being referred to here is in the factory object or in static memory. isolate until I figure it out
-  RETURN_ERROR_CODE(DWriteCreateFactory(
-    DWRITE_FACTORY_TYPE_ISOLATED,
-    __uuidof(IDWriteFactory),
-    reinterpret_cast<IUnknown**>(&factory)
-  ));
-
-  // Get the system font collection.
-  IDWriteFontCollection *collection = NULL;
+  ComPtr<IDWriteFactory> factory;
+  RETURN_ERROR_CODE(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory),
+    reinterpret_cast<IUnknown**>(factory.GetAddressOf())));
+  ComPtr<IDWriteFontCollection> collection;
   RETURN_ERROR_CODE(factory->GetSystemFontCollection(&collection));
 
-  // find the font for the given postscript name
-  FontDescriptor *desc = new FontDescriptor();
-  desc->postscriptName = postscriptName;
-  FontDescriptor *font = NULL;
-  RETURN_ERROR_CODE(findFont(&font, desc));
-
-  // create a text format object for this font
-  IDWriteTextFormat *format = NULL;
-  if (font) {
-    WCHAR *familyName = utf8ToUtf16(font->family);
-
-    // create a text format
-    RETURN_ERROR_CODE(factory->CreateTextFormat(
-      familyName,
-      collection,
-      (DWRITE_FONT_WEIGHT)font->weight,
-      font->italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
-      (DWRITE_FONT_STRETCH)font->width,
-      12.0,
-      L"en-us",
-      &format
-    ));
-
-    delete familyName;
-    delete font;
-  } else {
-    // this should never happen, but just in case, let the system
-    // decide the default font in case findFont returned nothing.
-    RETURN_ERROR_CODE(factory->CreateTextFormat(
-      L"",
-      collection,
-      DWRITE_FONT_WEIGHT_REGULAR,
-      DWRITE_FONT_STYLE_NORMAL,
-      DWRITE_FONT_STRETCH_NORMAL,
-      12.0,
-      L"en-us",
-      &format
-    ));
+  FontDescriptor *match = nullptr;
+  if (FAILED(resolveFont(&match, postscriptName, FontWeightNormal, false))) {
+    // Keep substituteFont available on systems predating IDWriteFactory3.
+    FontDescriptor query(nullptr, postscriptName, nullptr, nullptr, nullptr, nullptr,
+                         FontWeightUndefined, FontWidthUndefined, false, false);
+    RETURN_ERROR_CODE(findFont(&match, &query));
   }
+  std::unique_ptr<FontDescriptor> font(match);
+  std::wstring family = utf8ToUtf16(font ? font->family : "");
+  ComPtr<IDWriteTextFormat> format;
+  RETURN_ERROR_CODE(factory->CreateTextFormat(
+    family.c_str(), collection.Get(),
+    font ? (DWRITE_FONT_WEIGHT)font->weight : DWRITE_FONT_WEIGHT_REGULAR,
+    font && font->italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
+    font ? (DWRITE_FONT_STRETCH)font->width : DWRITE_FONT_STRETCH_NORMAL,
+    12.0, L"en-us", &format));
 
-  // convert utf8 string for substitution to utf16
-  WCHAR *str = utf8ToUtf16(string);
-
-  // create a text layout for the substitution string
-  IDWriteTextLayout *layout = NULL;
+  std::wstring text = utf8ToUtf16(string);
+  ComPtr<IDWriteTextLayout> layout;
   RETURN_ERROR_CODE(factory->CreateTextLayout(
-    str,
-    wcslen(str),
-    format,
-    100.0,
-    100.0,
-    &layout
-  ));
+    text.c_str(), static_cast<UINT32>(text.size()), format.Get(), 100.0, 100.0, &layout));
 
-  // render it using a custom renderer that saves the physical font being used
-  FontFallbackRenderer *renderer = new FontFallbackRenderer(collection);
-  RETURN_ERROR_CODE(layout->Draw(NULL, renderer, 100.0, 100.0));
-
-  // if we found something, create a result object
-  if (renderer->font) {
-    RETURN_ERROR_CODE(resultFromFont(res, renderer->font));
-  }
-
-  // free all the things
-  delete renderer;
-  layout->Release();
-  format->Release();
-
-  desc->postscriptName = NULL;
-  delete desc;
-  delete str;
-  collection->Release();
-  factory->Release();
-
-  return 0;
+  ComPtr<FontFallbackRenderer> renderer(new FontFallbackRenderer(collection.Get()));
+  RETURN_ERROR_CODE(layout->Draw(nullptr, renderer.Get(), 100.0, 100.0));
+  return renderer->font ? resultFromFont(res, renderer->font.Get()) : S_OK;
 }

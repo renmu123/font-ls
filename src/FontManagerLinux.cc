@@ -1,4 +1,6 @@
 #include <fontconfig/fontconfig.h>
+#include <cstdlib>
+#include <memory>
 
 #include "FontManagerImpl.h"
 #include "FontDescriptor.h"
@@ -27,7 +29,7 @@ int convertWeight(FontWeight weight) {
     case FontWeightUltraBold:
       return FC_WEIGHT_EXTRABOLD;
     case FontWeightHeavy:
-      return FC_WEIGHT_ULTRABLACK;
+      return FC_WEIGHT_BLACK;
     default:
       return FC_WEIGHT_REGULAR;
   }
@@ -51,6 +53,7 @@ FontWeight convertWeight(int weight) {
       return FontWeightBold;
     case FC_WEIGHT_EXTRABOLD:
       return FontWeightUltraBold;
+    case FC_WEIGHT_BLACK:
     case FC_WEIGHT_ULTRABLACK:
       return FontWeightHeavy;
     default:
@@ -109,8 +112,8 @@ FontWidth convertWidth(int width) {
 }
 
 FontDescriptor *createFontDescriptor(FcPattern *pattern) {
-  FcChar8 *path, *psName, *family, *style;
-  int weight, width, slant, spacing;
+  FcChar8 *path = nullptr, *psName = nullptr, *family = nullptr, *style = nullptr;
+  int weight = FC_WEIGHT_REGULAR, width = FC_WIDTH_NORMAL, slant = FC_SLANT_ROMAN, spacing = 0;
 
   FcPatternGetString(pattern, FC_FILE, 0, &path);
   FcPatternGetString(pattern, FC_POSTSCRIPT_NAME, 0, &psName);
@@ -122,7 +125,7 @@ FontDescriptor *createFontDescriptor(FcPattern *pattern) {
   FcPatternGetInteger(pattern, FC_SLANT, 0, &slant);
   FcPatternGetInteger(pattern, FC_SPACING, 0, &spacing);
 
-  return new FontDescriptor(
+  auto *face = new FontDescriptor(
     (char *) path,
     (char *) psName,
     (char *) family,
@@ -134,6 +137,12 @@ FontDescriptor *createFontDescriptor(FcPattern *pattern) {
     slant == FC_SLANT_ITALIC,
     spacing == FC_MONO
   );
+  int index;
+  if (FcPatternGetInteger(pattern, FC_INDEX, 0, &index) == FcResultMatch && index >= 0) {
+    // FreeType stores a variable font's named instance in the upper bits.
+    face->faceIndex = index & 0xffff;
+  }
+  return face;
 }
 
 ResultSet *getResultSet(FcFontSet *fs) {
@@ -155,7 +164,7 @@ long FontManagerImpl::getAvailableFonts(ResultSet **fonts) {
   FcInit();
 
   FcPattern *pattern = FcPatternCreate();
-  FcObjectSet *os = FcObjectSetBuild(FC_FILE, FC_POSTSCRIPT_NAME, FC_FAMILY, FC_STYLE, FC_WEIGHT, FC_WIDTH, FC_SLANT, FC_SPACING, NULL);
+  FcObjectSet *os = FcObjectSetBuild(FC_FILE, FC_INDEX, FC_POSTSCRIPT_NAME, FC_FAMILY, FC_STYLE, FC_WEIGHT, FC_WIDTH, FC_SLANT, FC_SPACING, NULL);
   FcFontSet *fs = FcFontList(NULL, pattern, os);
   *fonts = getResultSet(fs);
 
@@ -196,7 +205,7 @@ FcPattern *createPattern(FontDescriptor *desc) {
 
 long FontManagerImpl::findFonts(ResultSet **fonts, FontDescriptor *desc) {
   FcPattern *pattern = createPattern(desc);
-  FcObjectSet *os = FcObjectSetBuild(FC_FILE, FC_POSTSCRIPT_NAME, FC_FAMILY, FC_STYLE, FC_WEIGHT, FC_WIDTH, FC_SLANT, FC_SPACING, NULL);
+  FcObjectSet *os = FcObjectSetBuild(FC_FILE, FC_INDEX, FC_POSTSCRIPT_NAME, FC_FAMILY, FC_STYLE, FC_WEIGHT, FC_WIDTH, FC_SLANT, FC_SPACING, NULL);
   FcFontSet *fs = FcFontList(NULL, pattern, os);
   *fonts = getResultSet(fs);
 
@@ -204,6 +213,35 @@ long FontManagerImpl::findFonts(ResultSet **fonts, FontDescriptor *desc) {
   FcPatternDestroy(pattern);
   FcObjectSetDestroy(os);
 
+  return 0;
+}
+
+long FontManagerImpl::resolveFont(FontDescriptor **found, const char *name, int weight, bool italic) {
+  *found = nullptr;
+  // FcFontMatch may return an unrelated substitute on a miss. Restrict
+  // FcFontList to the requested name before comparing the available styles.
+  for (bool byFamily : {true, false}) {
+    FontDescriptor query(nullptr, byFamily ? nullptr : name, byFamily ? name : nullptr,
+                         nullptr, nullptr, nullptr, FontWeightUndefined, FontWidthUndefined, false, false);
+    ResultSet *matches = nullptr;
+    long error = findFonts(&matches, &query);
+    std::unique_ptr<ResultSet> owner(matches);
+    if (error) return error;
+    FontDescriptor *best = nullptr;
+    int distance = 2000;
+    for (auto *face : *matches) {
+      if (!face->path) continue;
+      int diff = std::abs((int)face->weight - weight) + (face->italic != italic ? 1000 : 0);
+      if (diff < distance) {
+        best = face;
+        distance = diff;
+      }
+    }
+    if (best) {
+      *found = new FontDescriptor(best);
+      break;
+    }
+  }
   return 0;
 }
 

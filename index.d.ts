@@ -1,5 +1,9 @@
 export interface FontDescriptor {
   readonly path: string;
+  /** Zero-based index in a font collection, when available. */
+  readonly faceIndex?: number;
+  readonly localizedName?: string;
+  readonly enName?: string;
   readonly style: string;
   readonly width: number;
   readonly family: string;
@@ -8,6 +12,15 @@ export interface FontDescriptor {
   readonly monospace: boolean;
   readonly postscriptName: string;
 }
+
+export interface ResolveFontOptions {
+  readonly name: string;
+  readonly weight?: number;
+  readonly italic?: boolean;
+}
+
+/** Look up a local family or PostScript name. Unknown names return null. */
+export function resolveFontSync(options: ResolveFontOptions): FontDescriptor | null;
 
 export interface QueryFontDescriptor {
   readonly path?: string;

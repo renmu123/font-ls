@@ -21,13 +21,18 @@ char* CFStringToUtf8String(CFStringRef str)
 }
 
 char* getStringAttribute(CTFontDescriptorRef ref, CFStringRef attr) {
-  return CFStringToUtf8String((CFStringRef)CTFontDescriptorCopyAttribute(ref, attr));
+  CFStringRef value = (CFStringRef)CTFontDescriptorCopyAttribute(ref, attr);
+  char *text = CFStringToUtf8String(value);
+  if (value) CFRelease(value);
+  return text;
 }
 
 char* getLocalizedAttribute(CTFontDescriptorRef ref, CFStringRef attr, CFStringRef *localized) {
   CFTypeRef value = CTFontDescriptorCopyLocalizedAttribute(ref, attr, localized);
-  if(value && (CFStringRef)value) {
-    return CFStringToUtf8String((CFStringRef)value);
+  if (value) {
+    char *text = CFStringToUtf8String((CFStringRef)value);
+    CFRelease(value);
+    return text;
   }
   return getStringAttribute(ref, attr);
 }
@@ -128,6 +133,9 @@ long createFontDescriptor(FontDescriptor **res, CTFontDescriptorRef descriptor) 
 
 struct DarwinInstanceData {
   CTFontCollectionRef collection = NULL;
+  ~DarwinInstanceData() {
+    if (collection) CFRelease(collection);
+  }
 };
 
 FontManagerImpl::FontManagerImpl() : instance_data(new DarwinInstanceData()) {}
@@ -277,6 +285,30 @@ CTFontDescriptorRef findBest(FontDescriptor *desc, NSArray *matches) {
   return best;
 }
 
+long FontManagerImpl::resolveFont(FontDescriptor **found, const char *name, int weight, bool italic) {
+  *found = nullptr;
+  @autoreleasepool {
+    NSString *query = [NSString stringWithUTF8String:name];
+    FontDescriptor traits;
+    traits.weight = (FontWeight)weight;
+    traits.italic = italic;
+    for (NSString *key in @[(id)kCTFontFamilyNameAttribute, (id)kCTFontNameAttribute]) {
+      CTFontDescriptorRef descriptor = CTFontDescriptorCreateWithAttributes((CFDictionaryRef)@{key: query});
+      NSArray *matches = (NSArray *)CTFontDescriptorCreateMatchingFontDescriptors(
+        descriptor, (CFSetRef)[NSSet setWithObject:key]);
+      CFRelease(descriptor);
+      CTFontDescriptorRef best = findBest(&traits, matches);
+      if (best) {
+        long error = createFontDescriptor(found, best);
+        [matches release];
+        return error;
+      }
+      [matches release];
+    }
+  }
+  return 0;
+}
+
 long FontManagerImpl::findFont(FontDescriptor **foundFont, FontDescriptor *desc) {
   CTFontDescriptorRef descriptor = getFontDescriptor(desc);
   NSArray *matches = (NSArray *) CTFontDescriptorCreateMatchingFontDescriptors(descriptor, NULL);
@@ -310,6 +342,7 @@ long FontManagerImpl::substituteFont(FontDescriptor **res, char *postscriptName,
   NSDictionary *attrs = @{(id)kCTFontNameAttribute: ps};
   CTFontDescriptorRef descriptor = CTFontDescriptorCreateWithAttributes((CFDictionaryRef) attrs);
   CTFontRef font = CTFontCreateWithFontDescriptor(descriptor, 12.0, NULL);
+  CFRelease(descriptor);
 
   // find a substitute font that support the given characters
   NSString *str = [NSString stringWithUTF8String:string];

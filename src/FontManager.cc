@@ -155,14 +155,13 @@ Napi::Value FontManagerInterface::findFonts(const Napi::CallbackInfo& info) {
   } else {
     ResultSet *results = NULL;
     long error = impl->findFonts(&results, descriptor);
+    delete descriptor;
     if (error != 0) {
       Napi::Error::New(env).ThrowAsJavaScriptException();
       return env.Null();
     }
 
-    Napi::Object res = collectResults(env, results);
-    delete descriptor;
-    return res;
+    return collectResults(env, results);
   }
 }
 
@@ -193,14 +192,13 @@ Napi::Value FontManagerInterface::findFont(const Napi::CallbackInfo& info) {
   } else {
     FontDescriptor *result = NULL;
     long error = impl->findFont(&result, descriptor);
+    delete descriptor;
     if (error != 0) {
       Napi::Error::New(env).ThrowAsJavaScriptException();
       return env.Null();
     }
 
-    Napi::Value res = wrapResult(env, result);
-    delete descriptor;
-    return res;
+    return wrapResult(env, result);
   }
 }
 
@@ -243,11 +241,30 @@ Napi::Value FontManagerInterface::substituteFont(const Napi::CallbackInfo& info)
   }
 }
 
+// A missing name is a successful lookup with a null result.
+static Napi::Value resolveFontSync(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (!info[0].IsString() || !info[1].IsNumber() || !info[2].IsBoolean()) {
+    return throwError<false>(env, Napi::TypeError::New(env, "Expected name, weight and italic"));
+  }
+
+  std::string name = info[0].As<Napi::String>().Utf8Value();
+  FontDescriptor *result = nullptr;
+  long error = env.GetInstanceData<FontManagerImpl>()->resolveFont(
+    &result, name.c_str(), info[1].As<Napi::Number>().Int32Value(), info[2].As<Napi::Boolean>().Value());
+  if (error != 0) {
+    return throwError<false>(env, Napi::Error::New(env, "Font lookup failed: " + std::to_string(error)));
+  }
+  return wrapResult(env, result);
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
   env.SetInstanceData<FontManagerImpl>(new FontManagerImpl());
 
   exports.Set("getAvailableFonts", Napi::Function::New(env, FontManagerInterface::getAvailableFonts<true>));
   exports.Set("getAvailableFontsSync", Napi::Function::New(env, FontManagerInterface::getAvailableFonts<false>));
+
+  exports.Set("resolveFontSync", Napi::Function::New(env, resolveFontSync));
 
   exports.Set("findFonts", Napi::Function::New(env, FontManagerInterface::findFonts<true>));
   exports.Set("findFontsSync", Napi::Function::New(env, FontManagerInterface::findFonts<false>));

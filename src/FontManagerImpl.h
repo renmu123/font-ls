@@ -11,6 +11,7 @@ struct FontManagerImpl {
   FontManagerImpl& operator= (FontManagerImpl&&) = delete;
 
   long getAvailableFonts(ResultSet **);
+  long resolveFont(FontDescriptor **, const char *name, int weight, bool italic);
   long findFonts(ResultSet **, FontDescriptor *);
   long findFont(FontDescriptor **, FontDescriptor *);
   long substituteFont(FontDescriptor **, char *, char *);

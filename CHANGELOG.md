@@ -1,3 +1,11 @@
+# Unreleased
+
+- Add `resolveFontSync({ name, weight, italic })` to look up an installed font by family or PostScript name. Unknown names return `null`.
+- Return `faceIndex` for fonts on Windows and Linux when available. Add TypeScript declarations for `faceIndex`, `localizedName`, and `enName`.
+- Match localized family names and weights such as Light, Semibold, and Black on Windows while preserving the requested font width.
+- Correct the mapping between weight 900 and Fontconfig's Black weight on Linux.
+- Fix native memory management in font queries and release leaked CoreText objects during font substitution on macOS.
+
 # 0.6.8
 
 - add electron 45 support
