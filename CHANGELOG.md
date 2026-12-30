@@ -1,4 +1,4 @@
-# Unreleased
+# 0.7.0
 
 - Add `resolveFontSync({ name, weight, italic })` to look up an installed font by family or PostScript name. Unknown names return `null`.
 - Return `faceIndex` for fonts on Windows and Linux when available. Add TypeScript declarations for `faceIndex`, `localizedName`, and `enName`.
